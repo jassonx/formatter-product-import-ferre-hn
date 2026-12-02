@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.DS_Store
+
+# Listas de precios y CSV generados. No se suben al repositorio.
+datos/
+formateado/
+migracion/
