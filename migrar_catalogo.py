@@ -5,15 +5,21 @@ No importa al inventario. Deja un renglón por presentación.
 
 `colapsar_stock` dice si esas presentaciones son un solo producto:
 `si` cuando todas convierten a cantidades distintas de la misma dimensión
-(barniz, esmalte, pegamento en mililitros). `no` cuando la referencia solo
-junta la familia y cada clave sigue siendo su producto (cubeta, calibre,
-pieza, metro contra kilo).
+(barniz, esmalte, pegamento en mililitros; cubeta, galón y litro; kilo y saco;
+tubo en barra y en metro). `no` cuando la referencia solo junta la familia y
+cada clave sigue siendo su producto (cubeta por número, calibre, pieza,
+metro contra kilo).
+
+La familia se arma con el nombre del producto sin la presentación, no con las
+letras de la clave: el proveedor mete una letra de presentación en la clave
+(`TUBGA013` metro, `TUBGAB013` barra) y el prefijo ya no es el mismo.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -54,8 +60,10 @@ CATEGORIAS = {
     "AGUAP": "AGUAP",
 }
 
-# Un galón de este catálogo son 19 litros. El sistema guarda el stock en ml.
-GALON_EN_LITROS = 19
+# Reglas del negocio. El sistema guarda el stock en ml, cm y g.
+GALON_EN_LITROS = 4  # galón de producto (pintura, impermeabilizante, pegamento)
+CUBETA_EN_LITROS = 19  # cubeta de producto
+BARRA_EN_METROS = 6  # barra de tubo cuando el texto no trae el largo
 MIN_RESTO = 8
 MIN_RESTO_COLAPSO = 12
 MIN_RECORTE = 15
@@ -68,10 +76,51 @@ MEDIDA_LITROS = re.compile(
     r"(\d+(?:\.\d+)?)\s*(?:LITROS|LITRO|LTS|LT)\b", re.IGNORECASE
 )
 MEDIDA_KG = re.compile(r"(\d+(?:\.\d+)?)\s*KG\b", re.IGNORECASE)
+MEDIDA_GR = re.compile(r"(\d+(?:\.\d+)?)\s*(?:GRS|GR)\b", re.IGNORECASE)
 MEDIDA_M = re.compile(r"(\d+(?:\.\d+)?)\s*(?:MT|MTS|M)\b", re.IGNORECASE)
 MEDIDA_CM = re.compile(r"(\d+(?:\.\d+)?)\s*CM\b", re.IGNORECASE)
-GALON = re.compile(r"GAL[OÓ]N|\(\s*GAL\s*\)", re.IGNORECASE)
+LARGO_MT = re.compile(r"(\d+(?:\.\d+)?)\s*MTS?\b", re.IGNORECASE)
+
+# --- Envase: el reporte corta el texto a ancho fijo y deja (CUBET, (CUB, (CU, (GA ...
+GALON = re.compile(r"GAL[OÓ]N|\(\s*GAL\s*\)|\(\s*GA(?:L)?\s*$", re.IGNORECASE)
+GALON_QUITAR = re.compile(
+    r"\(\s*GAL(?:[OÓ]N)?(?![A-ZÑ])\s*\)?|GAL[OÓ]N|\(\s*GA\s*$", re.IGNORECASE
+)
+# Cubeta al final: es el envase. «(CUBETA», «(CUBET», «(CUBE», «(CUB)», «(CUB», «(CU».
+ENVASE_CUBETA = re.compile(
+    r"(?:\(\s*CUB(?:E(?:T(?:A)?)?)?\s*\)?|\(\s*CU|\bCUBETA)\s*$", re.IGNORECASE
+)
+# «P/CUBETA» y «TAPA» nombran otra cosa.
+NO_ES_ENVASE_CUBETA = re.compile(r"P/\s*CUBETA|PARA\s+CUBETA|\bTAPA\b", re.IGNORECASE)
+# Cubeta en cualquier parte del texto (solo para comparar nombres).
 PALABRA_CUBETA = re.compile(r"\(\s*CUBETA\s*\)|\bCUBETA\b|\(\s*CUB\s*\)", re.IGNORECASE)
+FRASCO_ML = re.compile(r"Frasco (\d+(?:\.\d+)?) ML$")
+ETIQUETA_MASA = re.compile(r"(\d+(?:\.\d+)?) (GR|KG)$")
+ETIQUETA_ROLLO = re.compile(r"Rollo (\d+(?:\.\d+)?) M$")
+
+# --- Gramos y kilos escritos en el texto: solo en productos que se consumen.
+# Un «45 GR» de un codo son grados y «PESA 1 KG» es la medida de la pesa.
+CONSUMIBLE = re.compile(
+    r"\b(ADHESIVO|SILICON|SILICONA|PASTA|COSMETICO|RESANA\w*|CEMENTO|GRASA|YESO|"
+    r"PEGAMENTO|SELLADOR|MASTIQUE|PEGAZULEJO|PEGAJUNTA|ESTUCO|MORTERO|LUBRICANTE|"
+    r"CLAVO|IMPERMEAB\w*|PINTURA|ACEITE|BARNIZ|ESMALTE|THINNER|AGUARRAS|SOLDADURA)\b",
+    re.IGNORECASE,
+)
+
+# --- Tubo en barra y rollo con largo escrito.
+ES_TUBO = re.compile(r"\s*TUBO")
+BARRA_TEXTO = re.compile(r"\(\s*BARRA\s*\)?|\bBARRA\b", re.IGNORECASE)
+ROLLO_PAREN = re.compile(r"\(\s*ROLLO[^)]*\)?", re.IGNORECASE)
+LARGO_PAREN = re.compile(r"\(\s*\d+(?:\.\d+)?\s*MTS?\.?\s*\)?", re.IGNORECASE)
+LARGO_FINAL = re.compile(r"\d+(?:\.\d+)?\s*MTS?\.?\s*$", re.IGNORECASE)
+PRODUCTO_ROLLO_LARGO = re.compile(
+    r"\b(CORDEL|POLIDUCTO|POLIFLEX|TUPSSA|MULTIMALLA)\b", re.IGNORECASE
+)
+PRODUCTO_ROLLO_FINAL = re.compile(r"\b(CORDEL|POLIDUCTO)\b", re.IGNORECASE)
+ROLLO_LARGO = re.compile(
+    r"ROLLO\s*(?:DE\s*)?(\d+(?:\.\d+)?)\s*M(?:TS?)?\b", re.IGNORECASE
+)
+LARGO_ABIERTO = re.compile(r"\(\s*(\d+(?:\.\d+)?)\s*MTS?\b", re.IGNORECASE)
 
 # La unidad ML del almacén, en estos catálogos, es metro lineal.
 # El mililitro del envase viene escrito en la descripción (250 ML) con unidad PZ o LT.
@@ -85,11 +134,13 @@ ETIQUETA_PIEZA = {
     "KT": "KT",
     "CA": "CA",
     "RO": "RO",
-    "BR": "BR",
+    "BR": "PZ",
     "BO": "BO",
 }
 
 # Nombre que ve el punto de venta. La clave de almacén no existe en el sistema nuevo.
+# BR solo es Barra cuando el producto es tubo (ver medida_de). Una batería con
+# unidad BR se vende por pieza.
 NOMBRE_UNIDAD = {
     "PZ": "Pieza",
     "PR": "Par",
@@ -100,16 +151,9 @@ NOMBRE_UNIDAD = {
     "KT": "Kit",
     "CA": "Caja",
     "RO": "Rollo",
-    "BR": "Barra",
+    "BR": "Pieza",
     "BO": "Bote",
 }
-
-# Cubeta al final: es el envase. «P/CUBETA» y «TAPA» nombran otra cosa.
-ENVASE_CUBETA = re.compile(r"(?:\(\s*CUBETA\s*\)?|\bCUBETA)\s*$", re.IGNORECASE)
-NO_ES_ENVASE_CUBETA = re.compile(r"P/\s*CUBETA|PARA\s+CUBETA|\bTAPA\b", re.IGNORECASE)
-# El reporte a veces corta «(GALON)» y deja «(GAL».
-GALON_CORTADO = re.compile(r"\(\s*GAL(?:ON)?\s*$", re.IGNORECASE)
-FRASCO_ML = re.compile(r"Frasco (\d+(?:\.\d+)?) ML$")
 
 NOMBRE_CUBETA = {
     "CUB-CUBASA": "CUBETA DE LAMINA CUBASA",
@@ -168,7 +212,7 @@ def numero_texto(texto: str) -> float:
 
 
 def entero_si_se_puede(valor: float) -> int | float:
-    if valor.is_integer():
+    if float(valor).is_integer():
         return int(valor)
     return valor
 
@@ -176,7 +220,8 @@ def entero_si_se_puede(valor: float) -> int | float:
 def formatear_cantidad(valor: float) -> str:
     if float(valor).is_integer():
         return str(int(valor))
-    return f"{valor:.2f}".rstrip("0").rstrip(".")
+    # Tres decimales: 3.785 L del galón de WD-40 no se puede redondear a 3.79.
+    return f"{valor:.3f}".rstrip("0").rstrip(".")
 
 
 def formatear_precio(valor: str) -> str:
@@ -199,19 +244,106 @@ def limpiar_resto(texto: str) -> str:
     return re.sub(r"\s+", " ", limpio).strip()
 
 
+# ---------------------------------------------------------------------------
+# Envase y presentación escritos en la descripción
+# ---------------------------------------------------------------------------
+
+
+def es_cubeta_producto(texto: str) -> bool:
+    """Cubeta como envase de un producto (pintura, impermeabilizante)."""
+    return bool(ENVASE_CUBETA.search(texto)) and not NO_ES_ENVASE_CUBETA.search(texto)
+
+
+def es_tubo(texto: str) -> bool:
+    return bool(ES_TUBO.match(texto.upper()))
+
+
+def es_consumible(texto: str) -> bool:
+    return bool(CONSUMIBLE.search(texto))
+
+
+def quitar_envase(texto: str) -> str:
+    """Quita galón y cubeta, completos o cortados por el ancho del reporte."""
+    salida = GALON_QUITAR.sub(" ", texto)
+    if not NO_ES_ENVASE_CUBETA.search(salida):
+        salida = ENVASE_CUBETA.sub(" ", salida)
+    return salida
+
+
 def resto_de(descripcion: str) -> str:
-    """Nombre sin la presentación de envase (galón, cubeta, mililitros)."""
+    """Nombre sin la presentación (envase, mililitros, gramos, barra, rollo).
+
+    Dos filas con el mismo resto son el mismo producto en otra presentación.
+    """
     texto = descripcion.upper()
+    texto = quitar_envase(texto)
     texto = PALABRA_CUBETA.sub(" ", texto)
     texto = GALON.sub(" ", texto)
     texto = MEDIDA_ML.sub(" ", texto)
     # El material del envase no es otro producto: «90 ML PLASTICO».
     texto = re.sub(r"\bPLASTIC[OA]\b", " ", texto)
+    if es_consumible(texto):
+        texto = MEDIDA_KG.sub(" ", texto)
+        texto = MEDIDA_GR.sub(" ", texto)
+    if es_tubo(texto):
+        texto = BARRA_TEXTO.sub(" ", texto)
+        texto = LARGO_PAREN.sub(" ", texto)
+    texto = ROLLO_PAREN.sub(" ", texto)
+    if PRODUCTO_ROLLO_LARGO.search(texto):
+        texto = LARGO_PAREN.sub(" ", texto)
+        if PRODUCTO_ROLLO_FINAL.search(texto):
+            texto = LARGO_FINAL.sub(" ", texto)
+    # «5 X 10 X 1.00» y «5X10X1.00» son el mismo texto.
+    texto = re.sub(r"(?<=\d)\s*X\s*(?=\d)", "X", texto)
     return limpiar_resto(texto)
+
+
+def clave_nombre(texto: str) -> str:
+    """Texto para comparar nombres: sin puntuación y con «5 X 10» igual a «5X10»."""
+    return limpiar_resto(re.sub(r"(?<=\d)\s*X\s*(?=\d)", "X", texto.upper()))
 
 
 def resto_sin_numero(descripcion: str) -> str:
     return limpiar_resto(TOKEN_NUMERO.sub(" ", descripcion.upper()))
+
+
+def largo_barra(texto: str) -> float:
+    """Largo de la barra de tubo: el del texto («3.05 MT», «(6 MT)») o 6 m."""
+    coincidencia = LARGO_MT.search(texto)
+    if coincidencia:
+        return numero_texto(coincidencia.group(1))
+    return float(BARRA_EN_METROS)
+
+
+def medida_barra(texto: str) -> Medida:
+    largo = largo_barra(texto)
+    return Medida("length", int(round(largo * 100)), "m", largo, "Barra")
+
+
+def es_barra_de_tubo(texto: str, unidad: str) -> bool:
+    if not es_tubo(texto):
+        return False
+    if unidad == "BR" or BARRA_TEXTO.search(texto):
+        return True
+    return unidad in {"PZ", ""} and bool(LARGO_PAREN.search(texto))
+
+
+def largo_rollo(texto: str) -> float | None:
+    """Largo del rollo si el texto lo dice. None si no."""
+    texto = texto.upper()
+    coincidencia = ROLLO_LARGO.search(texto)
+    if coincidencia:
+        return numero_texto(coincidencia.group(1))
+    if not PRODUCTO_ROLLO_LARGO.search(texto):
+        return None
+    coincidencia = LARGO_ABIERTO.search(texto)
+    if coincidencia:
+        return numero_texto(coincidencia.group(1))
+    if PRODUCTO_ROLLO_FINAL.search(texto):
+        coincidencia = LARGO_FINAL.search(texto)
+        if coincidencia:
+            return numero_texto(LARGO_MT.search(coincidencia.group(0)).group(1))
+    return None
 
 
 def medida_de(descripcion: str, unidad: str) -> Medida | None:
@@ -223,8 +355,27 @@ def medida_de(descripcion: str, unidad: str) -> Medida | None:
     if unidad == "ML":
         return Medida("length", 100, "m", 1, "Metro")
 
+    # Barra de tubo: 6 m, o el largo que diga el texto. La batería con
+    # unidad BR no es tubo y no pasa por aquí.
+    if es_barra_de_tubo(texto, unidad):
+        return medida_barra(texto)
+
+    # Galón de producto: 4 litros, o los litros que el texto ya traiga
+    # (WD-40 dice 3.785 LTS).
     if GALON.search(texto):
-        return Medida("volume", GALON_EN_LITROS * 1000, "l", GALON_EN_LITROS, "Galón")
+        coincidencia = MEDIDA_LITROS.search(texto)
+        cantidad = (
+            numero_texto(coincidencia.group(1))
+            if coincidencia
+            else float(GALON_EN_LITROS)
+        )
+        return Medida("volume", int(round(cantidad * 1000)), "l", cantidad, "Galón")
+
+    # Cubeta de producto: 19 litros.
+    if es_cubeta_producto(texto):
+        return Medida(
+            "volume", CUBETA_EN_LITROS * 1000, "l", float(CUBETA_EN_LITROS), "Cubeta"
+        )
 
     coincidencia = MEDIDA_ML.search(texto)
     if coincidencia:
@@ -251,6 +402,29 @@ def medida_de(descripcion: str, unidad: str) -> Medida | None:
             cantidad,
             f"{entero_si_se_puede(cantidad)} KG",
         )
+
+    # Kilos y gramos escritos en un producto que se consume (saco, bote, tubo).
+    if unidad in {"PZ", ""} and es_consumible(texto):
+        coincidencia = MEDIDA_KG.search(texto)
+        if coincidencia:
+            cantidad = numero_texto(coincidencia.group(1))
+            return Medida(
+                "mass",
+                int(round(cantidad * 1000)),
+                "kg",
+                cantidad,
+                f"{entero_si_se_puede(cantidad)} KG",
+            )
+        coincidencia = MEDIDA_GR.search(texto)
+        if coincidencia:
+            cantidad = numero_texto(coincidencia.group(1))
+            return Medida(
+                "mass",
+                int(round(cantidad)),
+                "g",
+                cantidad,
+                f"{entero_si_se_puede(cantidad)} GR",
+            )
 
     if unidad == "CM":
         coincidencia = MEDIDA_CM.search(texto)
@@ -339,6 +513,21 @@ def nombre_comun(descripciones: list[str]) -> str:
     return max(descripciones, key=len).strip()
 
 
+def nombre_del_grupo(miembros: list[Registro]) -> str:
+    """Nombre común de las presentaciones, ya sin el envase de cada una.
+
+    Se limpia cada descripción antes de comparar. Si no, «VERDE NILO(CUBETA»
+    contra «VERDE NILO (GALON» deja de coincidir en la palabra NILO.
+    """
+    limpias = [
+        limpiar_nombre(reg.fila.get("Descripcion", ""), presentacion_de(reg))
+        for reg in miembros
+    ]
+    if len({clave_nombre(texto) for texto in limpias}) == 1:
+        return min(limpias, key=len)
+    return nombre_comun(limpias)
+
+
 def _se_puede_agrupar(medidas: list[Medida | None]) -> bool:
     if len(medidas) < 2 or any(medida is None for medida in medidas):
         return False
@@ -384,8 +573,6 @@ def referencias_de(prefijo: str, restos: list[str]) -> list[str]:
         n = vistos.get(clave, 0) + 1
         vistos[clave] = n
         salida.append(f"{prefijo}-{clave}" if n == 1 else f"{prefijo}-{clave}-{n}")
-    # Si dos grupos recibieron el mismo token, el segundo ya trae -2.
-    # El primero también choca si el token se repite: se corrige abajo.
     conteo: dict[str, int] = {}
     for referencia in salida:
         conteo[referencia] = conteo.get(referencia, 0) + 1
@@ -400,15 +587,51 @@ def referencias_de(prefijo: str, restos: list[str]) -> list[str]:
     return unicos
 
 
+def base_referencia(claves: list[str]) -> str:
+    """Letras que comparten las claves de la familia (TUBGA013 y TUBGAB013 → TUBGA)."""
+    letras = []
+    for clave in claves:
+        coincidencia = RAIZ.match(clave)
+        letras.append(coincidencia.group(1) if coincidencia else clave)
+    comun = os.path.commonprefix(letras)
+    # Las claves de una familia solo se distinguen por una letra de presentación
+    # (TUBGA / TUBGAB). Si difieren en más, el prefijo común es demasiado genérico.
+    if len(comun) >= max(3, min(len(texto) for texto in letras) - 1):
+        return comun
+    return ""
+
+
+def asignar_referencia(
+    candidata: str,
+    claves: set[str],
+    primera: str,
+    reservados: set[str],
+    usados: set[str],
+) -> str:
+    """Una referencia que no choque con otro producto, de este archivo o de otro."""
+    if candidata not in usados and (candidata not in reservados or candidata in claves):
+        usados.add(candidata)
+        return candidata
+    referencia = primera
+    n = 2
+    while referencia in usados:
+        referencia = f"{primera}-{n}"
+        n += 1
+    usados.add(referencia)
+    return referencia
+
+
+# ---------------------------------------------------------------------------
+# Nombre y presentación visibles
+# ---------------------------------------------------------------------------
+
+
 def presentacion_de(reg: Registro) -> str:
     """Nombre de la unidad de venta. No es la unidad con la que se cuenta el stock."""
-    descripcion = reg.fila.get("Descripcion") or ""
     if reg.medida is not None:
         return reg.medida.etiqueta
-    if GALON_CORTADO.search(descripcion):
-        return "Galón"
-    if ENVASE_CUBETA.search(descripcion) and not NO_ES_ENVASE_CUBETA.search(descripcion):
-        return "Cubeta"
+    if ROLLO_PAREN.search(reg.fila.get("Descripcion") or ""):
+        return "Rollo"
     return NOMBRE_UNIDAD.get(reg.unidad_cruda, "Pieza")
 
 
@@ -416,12 +639,21 @@ def limpiar_nombre(nombre: str, presentacion: str) -> str:
     """Quita del nombre el envase que la presentación ya dice."""
     texto = nombre.strip()
     if presentacion == "Galón":
-        texto = re.sub(r"\s*\(\s*GAL(?:ON)?\s*\)?", "", texto, flags=re.IGNORECASE)
+        texto = GALON_QUITAR.sub("", texto)
     elif presentacion == "Cubeta":
-        texto = re.sub(r"\s*\(?\s*CUBETA\s*\)?\s*$", "", texto, flags=re.IGNORECASE)
-        texto = re.sub(r"([A-ZÑ0-9])\(", r"\1 (", texto)
+        texto = ENVASE_CUBETA.sub("", texto)
+        texto = re.sub(r"([A-ZÑ0-9\.])\(", r"\1 (", texto)
+    elif presentacion == "Barra":
+        texto = BARRA_TEXTO.sub(" ", texto)
+        texto = LARGO_PAREN.sub(" ", texto)
+    elif ETIQUETA_ROLLO.fullmatch(presentacion):
+        texto = ROLLO_PAREN.sub(" ", texto)
+        texto = LARGO_PAREN.sub(" ", texto)
+        if PRODUCTO_ROLLO_FINAL.search(texto):
+            texto = LARGO_FINAL.sub(" ", texto)
     else:
         frasco = FRASCO_ML.fullmatch(presentacion)
+        masa = ETIQUETA_MASA.fullmatch(presentacion)
         if frasco:
             cantidad = re.escape(frasco.group(1))
             texto = re.sub(
@@ -430,10 +662,21 @@ def limpiar_nombre(nombre: str, presentacion: str) -> str:
                 texto,
                 flags=re.IGNORECASE,
             )
+        elif masa and es_consumible(texto):
+            cantidad = re.escape(masa.group(1))
+            texto = re.sub(
+                rf"\(?\s*(?<![\d.]){cantidad}\s*(?:GRS|GR|KG)\b\.?\s*\)?",
+                " ",
+                texto,
+                flags=re.IGNORECASE,
+            )
+    texto = re.sub(r"\(\s*\)", " ", texto)
     return re.sub(r"\s+", " ", texto).strip(" -,")
 
 
-def nombre_visible(nombre: str, descripcion: str, presentacion: str, colapsar: str) -> str:
+def nombre_visible(
+    nombre: str, descripcion: str, presentacion: str, colapsar: str
+) -> str:
     """Deja el número de calibre o cubeta en el nombre cuando cada talla es su producto."""
     texto = limpiar_nombre(nombre, presentacion)
     if colapsar != "no":
@@ -445,7 +688,9 @@ def nombre_visible(nombre: str, descripcion: str, presentacion: str, colapsar: s
     if re.search(rf"{re.escape(simbolo)}\s*{numero}\b", texto):
         return texto
     if re.search(rf"{re.escape(simbolo)}\s*$", texto):
-        return re.sub(rf"{re.escape(simbolo)}\s*$", f"{simbolo} {numero}", texto).strip()
+        return re.sub(
+            rf"{re.escape(simbolo)}\s*$", f"{simbolo} {numero}", texto
+        ).strip()
     return f"{texto} {simbolo} {numero}".strip()
 
 
@@ -508,9 +753,7 @@ def fila_suelta(reg: Registro) -> dict[str, str]:
 def etiqueta_visible(reg: Registro) -> str:
     if reg.medida is not None:
         return reg.medida.etiqueta
-    if PALABRA_CUBETA.search(reg.fila.get("Descripcion") or ""):
-        return "Cubeta"
-    return ETIQUETA_PIEZA.get(reg.unidad_cruda, "Pieza")
+    return presentacion_de(reg)
 
 
 def leer_filas(ruta: Path) -> list[dict[str, str]]:
@@ -528,6 +771,11 @@ def leer_filas(ruta: Path) -> list[dict[str, str]]:
     if faltantes:
         raise ValueError(f"Faltan columnas en {ruta}: {', '.join(sorted(faltantes))}")
     return filas
+
+
+# ---------------------------------------------------------------------------
+# Planes de agrupación
+# ---------------------------------------------------------------------------
 
 
 def _plan_cubetas(
@@ -678,110 +926,225 @@ def _componentes(
     return list(componentes.values())
 
 
-def _plan_restos(
-    registros: list[Registro], asignado: list[bool]
-) -> list[tuple[int, list[dict[str, str]]]]:
-    por_prefijo: dict[str, list[int]] = {}
-    for indice, reg in enumerate(registros):
-        if not asignado[indice] and reg.prefijo is not None:
-            por_prefijo.setdefault(reg.prefijo, []).append(indice)
-    planes: list[tuple[int, list[dict[str, str]]]] = []
-    for prefijo, indices in por_prefijo.items():
-        por_resto: dict[str, list[int]] = {}
-        for indice in indices:
-            resto = registros[indice].resto
-            if len(resto) < MIN_RESTO:
-                continue
-            por_resto.setdefault(resto, []).append(indice)
-        # También entran los restos de una sola fila: un nombre cortado
-        # («TROP», «TROPI», «TROPILUX») se junta aquí si de verdad es recorte.
-        utiles = dict(por_resto)
-        if not utiles:
+def _completar_con_hermanos(
+    miembros: list[Registro],
+) -> list[tuple[Registro, Medida | None]]:
+    """Da cantidad a las filas sin medida usando lo que dicen sus hermanas.
+
+    - Una fila en piezas que comparte nombre con un litro, un frasco o un galón es
+      la cubeta de 19 litros, aunque el reporte no diga la palabra.
+    - Un rollo con el largo escrito se mide en metros si el mismo producto se
+      vende por metro.
+
+    Devuelve lo que cambió, para deshacerlo si al final no se pueden juntar.
+    """
+    cambios: list[tuple[Registro, Medida | None]] = []
+    hay_volumen = any(
+        reg.medida is not None and reg.medida.dimension == "volume" for reg in miembros
+    )
+    hay_metro = any(reg.unidad_cruda == "ML" for reg in miembros)
+    for reg in miembros:
+        if reg.medida is not None:
             continue
-        componentes = _componentes(utiles, registros)
-        grupos: list[tuple[str, list[int]]] = []
-        for componente in componentes:
-            if len(componente) < 2:
-                continue
-            resto = registros[componente[0]].resto
-            grupos.append((resto, componente))
-        refs = referencias_de(prefijo, [resto for resto, _componente in grupos])
-        for referencia, (_resto, componente) in zip(refs, grupos):
-            miembros = [registros[indice] for indice in componente]
-            medidas = [reg.medida for reg in miembros]
-            restos = [reg.resto for reg in miembros]
-            colapsa = (
-                _se_puede_agrupar(medidas)
-                and min(len(resto) for resto in restos) >= MIN_RESTO_COLAPSO
-            )
-            if colapsa:
-                compra = max(
-                    (medida for medida in medidas if medida is not None),
-                    key=lambda medida: medida.base,
+        descripcion = reg.fila.get("Descripcion") or ""
+        if hay_volumen and reg.unidad_cruda in {"PZ", ""}:
+            coincidencia = MEDIDA_LITROS.search(descripcion.upper())
+            if coincidencia:
+                cantidad = numero_texto(coincidencia.group(1))
+                medida = Medida(
+                    "volume",
+                    int(round(cantidad * 1000)),
+                    "l",
+                    cantidad,
+                    f"{entero_si_se_puede(cantidad)} L",
                 )
-                ordenados = sorted(
-                    miembros,
-                    key=lambda reg: 0 if reg.medida is None else reg.medida.base,
-                )
-                nombre = nombre_comun(
-                    [reg.fila.get("Descripcion", "") for reg in ordenados]
-                )
-                filas = []
-                for reg in ordenados:
-                    if reg.medida is None:
-                        continue
-                    filas.append(
-                        salida_de(
-                            reg,
-                            referencia,
-                            nombre,
-                            reg.medida.etiqueta,
-                            reg.medida.unidad,
-                            reg.medida.contenido,
-                            compra.etiqueta,
-                            compra.unidad,
-                            compra.contenido,
-                            "si",
-                        )
-                    )
             else:
-                nombre = nombre_comun(
-                    [reg.fila.get("Descripcion", "") for reg in miembros]
+                medida = Medida(
+                    "volume",
+                    CUBETA_EN_LITROS * 1000,
+                    "l",
+                    float(CUBETA_EN_LITROS),
+                    "Cubeta",
                 )
-                etiquetas = [etiqueta_visible(reg) for reg in miembros]
-                textos = [reg.fila.get("Descripcion", "").strip() for reg in miembros]
-                usar_texto = len(set(etiquetas)) == 1 and len(set(textos)) > 1
-                filas = []
-                for reg, etiqueta, texto in zip(miembros, etiquetas, textos):
-                    _compra, unidad, contenido = venta_de(reg)
-                    desc = texto if usar_texto else etiqueta
-                    filas.append(
-                        salida_de(
-                            reg,
-                            referencia,
-                            nombre,
-                            desc,
-                            unidad,
-                            contenido,
-                            desc,
-                            unidad,
-                            contenido,
-                            "no",
-                        )
+            cambios.append((reg, reg.medida))
+            reg.medida = medida
+        elif hay_metro and reg.unidad_cruda in {"RO", "PZ"}:
+            largo = largo_rollo(descripcion)
+            if largo:
+                visible = entero_si_se_puede(largo)
+                cambios.append((reg, reg.medida))
+                reg.medida = Medida(
+                    "length", int(round(largo * 100)), "m", largo, f"Rollo {visible} M"
+                )
+    return cambios
+
+
+def _plan_restos(
+    registros: list[Registro],
+    asignado: list[bool],
+    usados: set[str],
+    reservados: set[str],
+) -> list[tuple[int, list[dict[str, str]]]]:
+    por_resto: dict[str, list[int]] = {}
+    for indice, reg in enumerate(registros):
+        if asignado[indice] or len(reg.resto) < MIN_RESTO:
+            continue
+        por_resto.setdefault(reg.resto, []).append(indice)
+
+    # Un nombre cortado comparte al menos los primeros caracteres con el completo.
+    cubos: dict[str, dict[str, list[int]]] = {}
+    for resto, indices in por_resto.items():
+        cubos.setdefault(resto[:MIN_RECORTE], {})[resto] = indices
+    componentes: list[list[int]] = []
+    for cubo in cubos.values():
+        componentes.extend(_componentes(cubo, registros))
+
+    grupos: list[tuple[list[int], list[Registro], bool]] = []
+    for componente in componentes:
+        if len(componente) < 2:
+            continue
+        indices = sorted(componente)
+        miembros = [registros[indice] for indice in indices]
+        cambios = _completar_con_hermanos(miembros)
+        # Dos claves con el mismo texto y la misma cantidad son una captura repetida.
+        # La segunda se queda como producto suelto y no estorba a la familia.
+        medidas = [reg.medida for reg in miembros]
+        if all(medida is not None for medida in medidas) and (
+            len({medida.dimension for medida in medidas if medida is not None}) == 1
+        ):
+            vistas: set[int] = set()
+            repetidas: list[Registro] = []
+            for reg in miembros:
+                assert reg.medida is not None
+                if reg.medida.base in vistas:
+                    repetidas.append(reg)
+                vistas.add(reg.medida.base)
+            if repetidas:
+                anteriores = {id(reg): anterior for reg, anterior in cambios}
+                for reg in repetidas:
+                    if id(reg) in anteriores:
+                        reg.medida = anteriores[id(reg)]
+                conservar = [
+                    posicion
+                    for posicion, reg in enumerate(miembros)
+                    if not any(reg is repetida for repetida in repetidas)
+                ]
+                indices = [indices[posicion] for posicion in conservar]
+                miembros = [miembros[posicion] for posicion in conservar]
+                cambios = [
+                    (reg, anterior)
+                    for reg, anterior in cambios
+                    if not any(reg is repetida for repetida in repetidas)
+                ]
+                if len(miembros) < 2:
+                    continue
+        medidas = [reg.medida for reg in miembros]
+        colapsa = _se_puede_agrupar(medidas) and (
+            min(len(reg.resto) for reg in miembros) >= MIN_RESTO_COLAPSO
+        )
+        if not colapsa:
+            for reg, anterior in cambios:
+                reg.medida = anterior
+            # Mismo texto y ninguna presentación distinta: son códigos repetidos,
+            # no una familia. Cada clave se queda como producto suelto.
+            textos = {
+                (reg.fila.get("Descripcion") or "").strip().upper() for reg in miembros
+            }
+            unidades = {reg.unidad_cruda for reg in miembros}
+            if len(textos) == 1 and len(unidades) == 1:
+                continue
+        grupos.append((indices, miembros, colapsa))
+
+    por_base: dict[str, list[int]] = {}
+    for posicion, (_indices, miembros, _colapsa) in enumerate(grupos):
+        base = base_referencia([reg.clave for reg in miembros]) or f"#{posicion}"
+        por_base.setdefault(base, []).append(posicion)
+    referencias: dict[int, str] = {}
+    for base, posiciones in por_base.items():
+        for posicion in posiciones:
+            indices, miembros, _colapsa = grupos[posicion]
+            claves = {reg.clave for reg in miembros}
+            primera = registros[indices[0]].clave
+            candidata = base if len(posiciones) == 1 and base[0] != "#" else primera
+            referencias[posicion] = asignar_referencia(
+                candidata, claves, primera, reservados, usados
+            )
+
+    planes: list[tuple[int, list[dict[str, str]]]] = []
+    for posicion, (indices, miembros, colapsa) in enumerate(grupos):
+        referencia = referencias[posicion]
+        if colapsa:
+            medidas = [reg.medida for reg in miembros]
+            compra = max(
+                (medida for medida in medidas if medida is not None),
+                key=lambda medida: medida.base,
+            )
+            ordenados = sorted(
+                miembros,
+                key=lambda reg: 0 if reg.medida is None else reg.medida.base,
+            )
+            nombre = nombre_del_grupo(ordenados)
+            filas = []
+            for reg in ordenados:
+                if reg.medida is None:
+                    continue
+                filas.append(
+                    salida_de(
+                        reg,
+                        referencia,
+                        nombre,
+                        reg.medida.etiqueta,
+                        reg.medida.unidad,
+                        reg.medida.contenido,
+                        compra.etiqueta,
+                        compra.unidad,
+                        compra.contenido,
+                        "si",
                     )
-            planes.append((min(componente), filas))
-            for indice in componente:
-                asignado[indice] = True
+                )
+        else:
+            nombre = nombre_del_grupo(miembros)
+            etiquetas = [etiqueta_visible(reg) for reg in miembros]
+            textos = [reg.fila.get("Descripcion", "").strip() for reg in miembros]
+            usar_texto = len(set(etiquetas)) == 1 and len(set(textos)) > 1
+            filas = []
+            for reg, etiqueta, texto in zip(miembros, etiquetas, textos):
+                _compra, unidad, contenido = venta_de(reg)
+                desc = texto if usar_texto else etiqueta
+                filas.append(
+                    salida_de(
+                        reg,
+                        referencia,
+                        nombre,
+                        desc,
+                        unidad,
+                        contenido,
+                        desc,
+                        unidad,
+                        contenido,
+                        "no",
+                    )
+                )
+        planes.append((min(indices), filas))
+        for indice in indices:
+            asignado[indice] = True
     return planes
 
 
-def migrar(filas: list[dict[str, str]]) -> list[dict[str, str]]:
+def migrar(
+    filas: list[dict[str, str]], usados: set[str] | None = None
+) -> list[dict[str, str]]:
+    """`usados` lleva los códigos de otros archivos, para que no se repitan."""
+    usados = set() if usados is None else usados
     registros = [preparar(fila) for fila in filas]
+    reservados = {reg.clave for reg in registros}
     asignado = [False] * len(registros)
     planes: list[tuple[int, list[dict[str, str]]]] = []
     planes.extend(_plan_cubetas(registros, asignado))
     planes.extend(_plan_numeros(registros, asignado))
-    planes.extend(_plan_restos(registros, asignado))
+    for _indice, filas_plan in planes:
+        usados.update(fila["referencia"] for fila in filas_plan)
+    planes.extend(_plan_restos(registros, asignado, usados, reservados))
     for indice, reg in enumerate(registros):
         if not asignado[indice]:
             planes.append((indice, [fila_suelta(reg)]))
@@ -789,6 +1152,8 @@ def migrar(filas: list[dict[str, str]]) -> list[dict[str, str]]:
     salida: list[dict[str, str]] = []
     for _indice, filas_plan in planes:
         salida.extend(filas_plan)
+    usados.update(reg.clave for reg in registros)
+    usados.update(fila["referencia"] for fila in salida)
     return salida
 
 
@@ -800,8 +1165,8 @@ def escribir(filas: list[dict[str, str]], ruta: Path) -> None:
         escritor.writerows(filas)
 
 
-def migrar_archivo(origen: Path, destino: Path) -> Path:
-    filas = migrar(leer_filas(origen))
+def migrar_archivo(origen: Path, destino: Path, usados: set[str] | None = None) -> Path:
+    filas = migrar(leer_filas(origen), usados)
     ruta = destino / f"{origen.stem}.csv"
     if ruta.resolve() == origen.resolve():
         raise ValueError(
@@ -817,10 +1182,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "origen",
-        nargs="?",
+        nargs="*",
         type=Path,
-        default=Path("formateado/FERRE-formateado.csv"),
-        help="CSV ya formateado por formatear_lista.py",
+        default=[Path("formateado/FERRE-formateado.csv")],
+        help="CSV ya formateado por formatear_lista.py. Pasa todos los catálogos "
+        "juntos para que las referencias no se repitan entre archivos.",
     )
     parser.add_argument(
         "-o",
@@ -830,17 +1196,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Carpeta del CSV de migración",
     )
     args = parser.parse_args(argv)
-    if not args.origen.is_file():
-        print(f"No existe el archivo {args.origen}", file=sys.stderr)
-        return 1
-    ruta = migrar_archivo(args.origen, args.salida)
-    with ruta.open(encoding="utf-8-sig", newline="") as archivo:
-        filas = list(csv.DictReader(archivo))
-    referencias = {fila["referencia"] for fila in filas}
-    colapsan = {fila["referencia"] for fila in filas if fila["colapsar_stock"] == "si"}
-    print(f"{len(filas)} presentaciones en {len(referencias)} productos")
-    print(f"{len(colapsan)} productos con stock junto")
-    print(ruta)
+    for origen in args.origen:
+        if not origen.is_file():
+            print(f"No existe el archivo {origen}", file=sys.stderr)
+            return 1
+    usados: set[str] = set()
+    for origen in args.origen:
+        ruta = migrar_archivo(origen, args.salida, usados)
+        with ruta.open(encoding="utf-8-sig", newline="") as archivo:
+            filas = list(csv.DictReader(archivo))
+        referencias = {fila["referencia"] for fila in filas}
+        colapsan = {
+            fila["referencia"] for fila in filas if fila["colapsar_stock"] == "si"
+        }
+        print(f"{len(filas)} presentaciones en {len(referencias)} productos")
+        print(f"{len(colapsan)} productos con stock junto")
+        print(ruta)
     return 0
 
 
